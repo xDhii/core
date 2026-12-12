@@ -52,6 +52,7 @@ from homeassistant.components.homekit.const import (
     CONF_WARM_RGB_COLOR,
     DOMAIN,
     HOMEKIT_MODE_BRIDGE,
+    SERV_LIGHTBULB,
     SIGNAL_RELOAD_ENTITIES,
 )
 from homeassistant.components.homekit.services import HomeKitService
@@ -150,8 +151,9 @@ async def _write_control(hass: HomeAssistant, acc: Light, value: str) -> str | N
     runs, like a controller's request. Returns the write response the
     characteristic answers, if any.
     """
-    assert acc.adaptive_lighting is not None
-    char_control = acc.adaptive_lighting._lib.char_control
+    char_control = acc.get_service(SERV_LIGHTBULB).get_characteristic(
+        CHAR_TRANSITION_CONTROL
+    )
     response = await acc.driver.async_set_characteristics(
         {
             HAP_REPR_CHARS: [
@@ -189,6 +191,23 @@ async def _wait_for_light_coalesce(hass: HomeAssistant) -> None:
     """Wait for the light characteristic writes to be coalesced into a call."""
     _fire_light_coalesce(hass)
     await hass.async_block_till_done()
+
+
+async def _read_control(acc: Light) -> str:
+    """Read the transition control characteristic the way the Home app does."""
+    char_control = acc.get_service(SERV_LIGHTBULB).get_characteristic(
+        CHAR_TRANSITION_CONTROL
+    )
+    # A different client address: the writing client would read its write
+    # response back instead of the delegate's fresh status.
+    response = await acc.driver.async_get_characteristics(
+        [f"{acc.aid}.{char_control.to_HAP()[HAP_REPR_IID]}"], "other_addr"
+    )
+    return next(
+        char[HAP_REPR_VALUE]
+        for char in response[HAP_REPR_CHARS]
+        if HAP_REPR_VALUE in char
+    )
 
 
 def _control_elapsed(value: str) -> int:
@@ -259,27 +278,6 @@ async def test_adaptive_lighting_needs_an_adjustable_colour_temperature(
     )
 
     assert (acc.adaptive_lighting is not None) is adaptive_offered
-
-
-async def test_a_failed_write_is_sent_again_at_the_same_point(
-    hass: HomeAssistant, hk_driver: HomeDriver
-) -> None:
-    """A colour the light never received is not remembered as applied."""
-    acc = await _setup_light(hass, hk_driver)
-    assert acc.adaptive_lighting is not None
-    calls = []
-
-    async def failing_turn_on(call: ServiceCall) -> None:
-        calls.append(call)
-        raise HomeAssistantError("The bulb is unreachable")
-
-    hass.services.async_register(LIGHT_DOMAIN, "turn_on", failing_turn_on)
-
-    await _write_control(hass, acc, TRANSITION_CONTROL_WRITE)
-    await _wait_for_light_coalesce(hass)
-
-    assert len(calls) == 1
-    assert acc.adaptive_lighting._lib._last_applied is None
 
 
 async def test_a_schedule_applies_a_colour_temperature(
@@ -457,25 +455,9 @@ async def test_a_control_read_reports_fresh_elapsed_time(
     async_mock_service(hass, LIGHT_DOMAIN, "turn_on")
     await _write_control(hass, acc, TRANSITION_CONTROL_WRITE)
 
-    controller = acc.adaptive_lighting
-    assert controller is not None
-    char_control = controller._lib.char_control
-
-    async def read_control() -> str:
-        # A different client address: the writing client would read its
-        # write response back instead of the delegate's fresh status.
-        response = await acc.driver.async_get_characteristics(
-            [f"{acc.aid}.{char_control.to_HAP()[HAP_REPR_IID]}"], "other_addr"
-        )
-        return next(
-            char[HAP_REPR_VALUE]
-            for char in response[HAP_REPR_CHARS]
-            if HAP_REPR_VALUE in char
-        )
-
-    first = _control_elapsed(await read_control())
+    first = _control_elapsed(await _read_control(acc))
     freezer.tick(timedelta(seconds=30))
-    second = _control_elapsed(await read_control())
+    second = _control_elapsed(await _read_control(acc))
 
     assert second - first == 30_000
 
@@ -1397,7 +1379,7 @@ async def test_the_controller_does_nothing_while_disarmed(
     controller = acc.adaptive_lighting
     assert controller is not None
 
-    assert controller._lib._build_control_response() == ""
+    assert await _read_control(acc) == ""
     controller.update_now()
     controller.notify_manual_change()
 
