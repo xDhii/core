@@ -1573,9 +1573,12 @@ def mock_async_zeroconf(mock_zeroconf: MagicMock) -> Generator[MagicMock]:
         zc = mock_aiozc.return_value
 
         async def _broadcast_result(*args: Any, **kwargs: Any) -> Any:
-            # zeroconf's async_*_service resolve to the broadcast task,
-            # which pyhap awaits a second time.
-            return asyncio.sleep(0)
+            # zeroconf's async_*_service resolve to the broadcast task, which
+            # pyhap awaits a second time. A finished future can be dropped
+            # unawaited, a coroutine would warn.
+            broadcast = asyncio.get_running_loop().create_future()
+            broadcast.set_result(None)
+            return broadcast
 
         zc.async_unregister_service = AsyncMock(side_effect=_broadcast_result)
         zc.async_register_service = AsyncMock(side_effect=_broadcast_result)
