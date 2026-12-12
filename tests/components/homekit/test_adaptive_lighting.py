@@ -1714,3 +1714,76 @@ async def test_driver_unpair_disarms_adaptive_lighting(
     assert hk_driver.state.paired_clients == {}
     assert acc.adaptive_lighting.transition is None
     assert STATE_KEY not in hk_driver.accessory_state(1)
+
+
+async def test_a_light_without_colour_temperature_gets_no_adaptive_lighting(
+    hass: HomeAssistant, hk_driver: HomeDriver
+) -> None:
+    """The option alone does not add the characteristics to a brightness-only light."""
+    hass.states.async_set(
+        "light.demo",
+        STATE_ON,
+        {
+            LightEntityCapabilityAttribute.SUPPORTED_COLOR_MODES: [
+                ColorMode.BRIGHTNESS
+            ],
+            LightEntityStateAttribute.BRIGHTNESS: 255,
+        },
+    )
+    await hass.async_block_till_done()
+    acc = Light(
+        hass, hk_driver, "Light", "light.demo", 1, {CONF_ADAPTIVE_LIGHTING: True}
+    )
+    hk_driver.add_accessory(acc)
+    acc.run()
+    await hass.async_block_till_done()
+    call_turn_on = async_mock_service(hass, LIGHT_DOMAIN, "turn_on")
+
+    exposed = {
+        characteristic.display_name
+        for service in acc.services
+        for characteristic in service.characteristics
+    }
+    await hk_driver.async_set_characteristics(
+        {
+            HAP_REPR_CHARS: [
+                {
+                    HAP_REPR_AID: acc.aid,
+                    HAP_REPR_IID: acc.char_brightness.to_HAP()[HAP_REPR_IID],
+                    HAP_REPR_VALUE: 50,
+                }
+            ]
+        },
+        "mock_addr",
+    )
+    await _wait_for_light_coalesce(hass)
+
+    assert "TransitionControl" not in exposed
+    assert "ActiveTransitionCount" not in exposed
+    assert len(call_turn_on) == 1
+    assert call_turn_on[0].data[LightServiceArgument.BRIGHTNESS_PCT] == 50
+
+
+async def test_a_point_the_light_rejected_is_sent_again_by_the_next_update(
+    hass: HomeAssistant, hk_driver: HomeDriver, freezer: FrozenDateTimeFactory
+) -> None:
+    """The retry reaches the light as a service call, whatever the controller keeps."""
+    acc = await _setup_light(hass, hk_driver)
+    assert acc.adaptive_lighting is not None
+    rejected: list[ServiceCall] = []
+
+    async def unreachable_turn_on(call: ServiceCall) -> None:
+        rejected.append(call)
+        raise HomeAssistantError("The bulb is unreachable")
+
+    hass.services.async_register(LIGHT_DOMAIN, "turn_on", unreachable_turn_on)
+    await _write_control(hass, acc, TRANSITION_CONTROL_WRITE)
+    await _wait_for_light_coalesce(hass)
+    assert len(rejected) == 1
+
+    landed = async_mock_service(hass, LIGHT_DOMAIN, "turn_on")
+    acc.adaptive_lighting.update_now()
+    await _wait_for_light_coalesce(hass)
+
+    assert len(landed) == 1
+    assert landed[0].data == rejected[0].data
