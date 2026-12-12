@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 import logging
 from typing import TYPE_CHECKING, Any, override
+import weakref
 
 from pyhap.const import CATEGORY_LIGHTBULB
 from pyhap.delegates import ServiceDelegate
@@ -57,6 +58,7 @@ from .const import (
     CONF_MIN_COLOR_TEMP_KELVIN,
     CONF_RGB_BELOW_KELVIN,
     CONF_WARM_RGB_COLOR,
+    DATA_LIGHT_COMMANDS,
     PROP_MAX_VALUE,
     PROP_MIN_VALUE,
     SERV_LIGHTBULB,
@@ -126,6 +128,20 @@ class _LightCommandSlot:
         self._discard_curve = discard_curve
         self._active: asyncio.Task[bool] | None = None
         self._waiting: _LightCommand | None = None
+
+    @callback
+    def attach(
+        self,
+        run: Callable[[_LightCommand], Coroutine[Any, Any, bool]],
+        discard_curve: Callable[[], None],
+    ) -> None:
+        """Hand the slot to the accessory that replaced the previous one.
+
+        What still waits is sent by the new accessory, built from its own
+        capabilities.
+        """
+        self._run = run
+        self._discard_curve = discard_curve
 
     @callback
     def submit(self, command: _LightCommand) -> None:
@@ -286,11 +302,21 @@ class Light(HomeAccessory):
         # the coalesce timer, which must not outlive the accessory: a reload
         # creates a replacement that writes its own.
         self._curve_temperature_pending = False
-        self._light_commands = _LightCommandSlot(
-            self.hass,
-            self._async_run_light_command,
-            self._async_discard_curve,
+        # The commands of a light outlive the accessory: a reload creates a
+        # replacement while a call of the old one may still be in flight.
+        slots: weakref.WeakValueDictionary[tuple[str, str], _LightCommandSlot] = (
+            self.hass.data.setdefault(
+                DATA_LIGHT_COMMANDS, weakref.WeakValueDictionary()
+            )
         )
+        slot_key = (self.driver.entry_id, self.entity_id)
+        if (slot := slots.get(slot_key)) is None:
+            slot = slots[slot_key] = _LightCommandSlot(
+                self.hass, self._async_run_light_command, self._async_discard_curve
+            )
+        else:
+            slot.attach(self._async_run_light_command, self._async_discard_curve)
+        self._light_commands = slot
 
         state = self.hass.states.get(self.entity_id)
         assert state

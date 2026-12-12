@@ -2050,3 +2050,129 @@ async def test_a_brightness_of_the_person_takes_the_curve_out_of_a_mixed_batch_w
     assert len(landed) == 2
     assert landed[1].data[LightServiceArgument.BRIGHTNESS_PCT] == 30
     assert LightServiceArgument.COLOR_TEMP_KELVIN not in landed[1].data
+
+
+async def _reload_light(
+    hass: HomeAssistant,
+    hk_driver: HomeDriver,
+    old: Light,
+    config: dict[str, Any] | None = None,
+) -> Light:
+    """Replace a light accessory the way a bridge reload does."""
+    old.async_stop()
+    new = Light(
+        hass,
+        hk_driver,
+        "Light",
+        old.entity_id,
+        old.aid,
+        config or {CONF_ADAPTIVE_LIGHTING: True},
+    )
+    hk_driver.add_accessory(new)
+    new.run()
+    # Not block_till_done: a call of the old accessory may still be in flight.
+    await asyncio.sleep(0)
+    return new
+
+
+async def test_an_off_after_a_reload_waits_for_the_call_the_old_accessory_left_in_flight(
+    hass: HomeAssistant, hk_driver: HomeDriver
+) -> None:
+    """A reload does not let the new accessory overtake what is still running."""
+    old = await _setup_light(hass, hk_driver)
+    curve_gate = asyncio.Event()
+    landed = await _start_a_slow_curve_write(hass, old, [curve_gate])
+    landed_before_off: list[int] = []
+
+    async def turn_off(call: ServiceCall) -> None:
+        landed_before_off.append(len(landed))
+
+    hass.services.async_register(LIGHT_DOMAIN, "turn_off", turn_off)
+    new = await _reload_light(hass, hk_driver, old)
+
+    await _send_chars(hk_driver, new, {"on": 0})
+    _fire_light_coalesce(hass)
+    await asyncio.sleep(0)
+    curve_gate.set()
+    await hass.async_block_till_done()
+
+    assert landed_before_off == [1]
+
+
+async def test_a_command_waiting_in_the_old_accessory_is_sent_by_the_new_one(
+    hass: HomeAssistant, hk_driver: HomeDriver
+) -> None:
+    """What a person asked before the reload reaches the light, as the new one builds it."""
+    hass.states.async_set(
+        "light.demo",
+        STATE_ON,
+        {
+            LightEntityCapabilityAttribute.SUPPORTED_COLOR_MODES: [
+                ColorMode.COLOR_TEMP,
+                ColorMode.RGB,
+            ],
+            LightEntityStateAttribute.BRIGHTNESS: 255,
+        },
+    )
+    await hass.async_block_till_done()
+    old = Light(
+        hass, hk_driver, "Light", "light.demo", 1, {CONF_ADAPTIVE_LIGHTING: True}
+    )
+    hk_driver.add_accessory(old)
+    old.run()
+    await hass.async_block_till_done()
+    curve_gate = asyncio.Event()
+    next_gate = asyncio.Event()
+    next_gate.set()
+    landed = await _start_a_slow_curve_write(hass, old, [curve_gate, next_gate])
+
+    await _send_chars(hk_driver, old, {"color_temp": 400})
+    _fire_light_coalesce(hass)
+    await asyncio.sleep(0)
+    # The reload brings a warm colour for the temperatures below the floor.
+    await _reload_light(
+        hass,
+        hk_driver,
+        old,
+        {
+            CONF_ADAPTIVE_LIGHTING: True,
+            CONF_RGB_BELOW_KELVIN: 3000,
+            CONF_WARM_RGB_COLOR: (255, 130, 30),
+        },
+    )
+    curve_gate.set()
+    await hass.async_block_till_done()
+
+    assert len(landed) == 2
+    assert LightServiceArgument.COLOR_TEMP_KELVIN in landed[0].data
+    assert LightServiceArgument.RGB_COLOR in landed[1].data
+    assert LightServiceArgument.COLOR_TEMP_KELVIN not in landed[1].data
+
+
+async def test_two_bridges_with_the_same_light_do_not_wait_for_each_other(
+    hass: HomeAssistant, hk_driver: HomeDriver, run_driver: HomeDriver
+) -> None:
+    """The commands of a light are ordered inside one bridge, not across bridges."""
+    first = await _setup_light(hass, hk_driver)
+    curve_gate = asyncio.Event()
+    landed = await _start_a_slow_curve_write(hass, first, [curve_gate])
+    landed_before_off: list[int] = []
+
+    async def turn_off(call: ServiceCall) -> None:
+        landed_before_off.append(len(landed))
+
+    hass.services.async_register(LIGHT_DOMAIN, "turn_off", turn_off)
+    second = Light(
+        hass, run_driver, "Light", "light.demo", 1, {CONF_ADAPTIVE_LIGHTING: True}
+    )
+    run_driver.add_accessory(second)
+    second.run()
+    await asyncio.sleep(0)
+
+    await _send_chars(run_driver, second, {"on": 0})
+    _fire_light_coalesce(hass)
+    await asyncio.sleep(0)
+    curve_gate.set()
+    await hass.async_block_till_done()
+
+    assert landed_before_off == [0]
