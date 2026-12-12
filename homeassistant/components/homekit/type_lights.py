@@ -175,8 +175,11 @@ class _LightCommandSlot:
         if waiting is None:
             return command
         if waiting.service == LightService.TURN_OFF:
-            # A point of the curve cannot be here: it is dropped before it is
-            # sent while a turn-off is pending.
+            if command.curve_only:
+                # Something else switched the light on while the turn-off was
+                # waiting, and a point of the curve must not undo it.
+                self._discard_curve()
+                return waiting
             return command
 
         char_values = dict(waiting.char_values)
@@ -197,14 +200,12 @@ class _LightCommandSlot:
             command = _LightCommand(
                 command.service, person, turn_on_token=command.turn_on_token
             )
-        elif waiting.curve_only and person.keys() & (
-            COLOR_ONLY_CHARS | {CHAR_BRIGHTNESS}
-        ):
+        elif waiting.curve and person.keys() & (COLOR_ONLY_CHARS | {CHAR_BRIGHTNESS}):
             # The point was computed for a colour and brightness that the
             # person has since replaced.
             if not command.curve:
                 self._discard_curve()
-            char_values = {}
+            char_values.pop(CHAR_COLOR_TEMPERATURE, None)
             curve = False
 
         if CHAR_COLOR_TEMPERATURE in char_values and (

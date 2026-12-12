@@ -1978,3 +1978,75 @@ async def test_a_curve_point_does_not_replace_the_colour_of_the_person_waiting(
         3333,
         2500,
     ]
+
+
+async def test_a_curve_point_does_not_undo_an_off_waiting_for_a_light_switched_on_elsewhere(
+    hass: HomeAssistant, hk_driver: HomeDriver
+) -> None:
+    """The Off the person asked for still goes out after something else lit the light."""
+    acc = await _setup_light(hass, hk_driver, state=STATE_OFF)
+    first_off_gate = asyncio.Event()
+    second_off_gate = asyncio.Event()
+    second_off_gate.set()
+    gates = [first_off_gate, second_off_gate]
+    off_calls: list[ServiceCall] = []
+
+    async def turn_off(call: ServiceCall) -> None:
+        await gates.pop(0).wait()
+        off_calls.append(call)
+
+    call_turn_on = async_mock_service(hass, LIGHT_DOMAIN, "turn_on")
+    hass.services.async_register(LIGHT_DOMAIN, "turn_off", turn_off)
+
+    # The light is already off, so no turn-off is left pending for the curve.
+    await _send_chars(hk_driver, acc, {"on": 0})
+    _fire_light_coalesce(hass)
+    await asyncio.sleep(0)
+    await _send_chars(hk_driver, acc, {"on": 0})
+    _fire_light_coalesce(hass)
+    await asyncio.sleep(0)
+    hass.states.async_set(
+        "light.demo",
+        STATE_ON,
+        {
+            LightEntityCapabilityAttribute.SUPPORTED_COLOR_MODES: [
+                ColorMode.COLOR_TEMP
+            ],
+            LightEntityStateAttribute.BRIGHTNESS: 255,
+            LightEntityStateAttribute.COLOR_TEMP_KELVIN: 4000,
+        },
+    )
+    await asyncio.sleep(0)
+    acc.async_set_adaptive_color_temperature(250)
+    _fire_light_coalesce(hass)
+    await asyncio.sleep(0)
+    first_off_gate.set()
+    await hass.async_block_till_done()
+
+    assert len(off_calls) == 2
+    assert not call_turn_on
+
+
+async def test_a_brightness_of_the_person_takes_the_curve_out_of_a_mixed_batch_waiting(
+    hass: HomeAssistant, hk_driver: HomeDriver
+) -> None:
+    """The point was computed for a brightness the person has since replaced."""
+    acc = await _setup_light(hass, hk_driver)
+    slow_gate = asyncio.Event()
+    next_gate = asyncio.Event()
+    next_gate.set()
+    landed = await _start_a_slow_curve_write(hass, acc, [slow_gate, next_gate])
+
+    acc.async_set_adaptive_color_temperature(250)
+    await _send_chars(hk_driver, acc, {"brightness": 60})
+    _fire_light_coalesce(hass)
+    await asyncio.sleep(0)
+    await _send_chars(hk_driver, acc, {"brightness": 30})
+    _fire_light_coalesce(hass)
+    await asyncio.sleep(0)
+    slow_gate.set()
+    await hass.async_block_till_done()
+
+    assert len(landed) == 2
+    assert landed[1].data[LightServiceArgument.BRIGHTNESS_PCT] == 30
+    assert LightServiceArgument.COLOR_TEMP_KELVIN not in landed[1].data
