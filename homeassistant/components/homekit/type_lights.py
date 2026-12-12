@@ -1,6 +1,7 @@
 """Class to hold all light accessories."""
 
 import asyncio
+from dataclasses import dataclass, field
 from datetime import datetime
 import logging
 from typing import TYPE_CHECKING, Any, override
@@ -25,6 +26,7 @@ from homeassistant.core import (
     CALLBACK_TYPE,
     Event,
     EventStateChangedData,
+    HomeAssistant,
     State,
     callback,
 )
@@ -62,7 +64,7 @@ from .const import (
 from .util import get_min_max
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Mapping
+    from collections.abc import Callable, Collection, Coroutine, Mapping
 
     from pyhap.characteristic import Characteristic
     from pyhap.context import ServiceWriteContext
@@ -79,6 +81,153 @@ DEFAULT_MIN_COLOR_TEMP = 2000  # 500 mireds
 DEFAULT_MAX_COLOR_TEMP = 6500  # 153 mireds
 
 COLOR_MODES_WITH_WHITES = {ColorMode.RGBW, ColorMode.RGBWW, ColorMode.WHITE}
+
+
+@dataclass
+class _LightCommand:
+    """What a coalesced batch of characteristic writes asks of the light."""
+
+    service: str
+    # The characteristics the person (or the curve) wrote, kept as intent so
+    # the service data is built when the command is sent, from the newest state.
+    char_values: dict[str, Any] = field(default_factory=dict)
+    # Whether the colour temperature in char_values is the curve's.
+    curve: bool = False
+    # What a turn-off reports in the event, which has no characteristics left.
+    description: str = ""
+    sets_colour: bool = False
+    turn_on_token: int | None = None
+    turn_off_token: int | None = None
+
+    @property
+    def curve_only(self) -> bool:
+        """Whether the curve's temperature is all the command holds."""
+        return self.curve and self.char_values.keys() == {CHAR_COLOR_TEMPERATURE}
+
+
+class _LightCommandSlot:
+    """Send the commands for one light one at a time.
+
+    The call in flight is never cancelled: an integration may already have
+    sent it to the device, and cancelling only hides the outcome. A newer
+    command waits for it instead, and a single waiting place keeps the
+    newest intent, so a slow light never builds up a backlog.
+    """
+
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        run: Callable[[_LightCommand], Coroutine[Any, Any, bool]],
+        discard_curve: Callable[[], None],
+    ) -> None:
+        """Create the slot of a light."""
+        self._hass = hass
+        self._run = run
+        self._discard_curve = discard_curve
+        self._active: asyncio.Task[bool] | None = None
+        self._waiting: _LightCommand | None = None
+
+    @callback
+    def submit(self, command: _LightCommand) -> None:
+        """Send the command now, or keep it until the call in flight is done."""
+        if self._active is None:
+            self._start(command)
+            return
+        self._waiting = self._merge(self._waiting, command)
+
+    @callback
+    def drop_curve(self) -> None:
+        """Forget the curve's temperature that still waits for its turn."""
+        waiting = self._waiting
+        if waiting is None or not waiting.curve:
+            return
+        self._discard_curve()
+        if waiting.curve_only:
+            self._waiting = None
+            return
+        del waiting.char_values[CHAR_COLOR_TEMPERATURE]
+        waiting.curve = False
+        waiting.sets_colour = False
+
+    def _start(self, command: _LightCommand) -> None:
+        task = self._hass.async_create_task(self._run(command), eager_start=True)
+        if task.done():
+            return
+        self._active = task
+        task.add_done_callback(self._async_done)
+
+    @callback
+    def _async_done(self, _task: asyncio.Task[bool]) -> None:
+        self._active = None
+        waiting, self._waiting = self._waiting, None
+        if waiting is None:
+            return
+        self._start(waiting)
+
+    def _merge(
+        self, waiting: _LightCommand | None, command: _LightCommand
+    ) -> _LightCommand:
+        """Keep the newest intent of the waiting command and the new one."""
+        if command.service == LightService.TURN_OFF:
+            if waiting is not None and waiting.curve:
+                self._discard_curve()
+            return command
+        if waiting is None:
+            return command
+        if waiting.service == LightService.TURN_OFF:
+            # A point of the curve cannot be here: it is dropped before it is
+            # sent while a turn-off is pending.
+            return command
+
+        char_values = dict(waiting.char_values)
+        curve = waiting.curve
+        person = {
+            char: value
+            for char, value in command.char_values.items()
+            if not (command.curve and char == CHAR_COLOR_TEMPERATURE)
+        }
+        if command.curve and (
+            char_values.keys() & {CHAR_HUE, CHAR_SATURATION}
+            or (CHAR_COLOR_TEMPERATURE in char_values and not curve)
+        ):
+            # The colour of the person is newer than the curve's point.
+            self._discard_curve()
+            if command.curve_only:
+                return waiting
+            command = _LightCommand(
+                command.service, person, turn_on_token=command.turn_on_token
+            )
+        elif waiting.curve_only and person.keys() & (
+            COLOR_ONLY_CHARS | {CHAR_BRIGHTNESS}
+        ):
+            # The point was computed for a colour and brightness that the
+            # person has since replaced.
+            if not command.curve:
+                self._discard_curve()
+            char_values = {}
+            curve = False
+
+        if CHAR_COLOR_TEMPERATURE in char_values and (
+            CHAR_SATURATION in command.char_values or CHAR_HUE in command.char_values
+        ):
+            del char_values[CHAR_COLOR_TEMPERATURE]
+            curve = False
+        if CHAR_COLOR_TEMPERATURE in command.char_values:
+            char_values.pop(CHAR_HUE, None)
+            char_values.pop(CHAR_SATURATION, None)
+            curve = command.curve
+        char_values.update(command.char_values)
+        return _LightCommand(
+            command.service,
+            char_values,
+            curve=curve and CHAR_COLOR_TEMPERATURE in char_values,
+            sets_colour=CHAR_COLOR_TEMPERATURE in char_values,
+            turn_on_token=(
+                command.turn_on_token
+                if command.turn_on_token is not None
+                else waiting.turn_on_token
+            ),
+        )
 
 
 class _LightServiceDelegate(ServiceDelegate):  # type: ignore[misc]
@@ -132,11 +281,15 @@ class Light(HomeAccessory):
         self._pending_turn_on_token = 0
         self._pending_turn_off = False
         self._pending_turn_off_token = 0
-        # Writes computed from the transition curve, which must not outlive
-        # the accessory: a reload creates a replacement that writes its own.
+        # The point of the transition curve that is in the batch waiting for
+        # the coalesce timer, which must not outlive the accessory: a reload
+        # creates a replacement that writes its own.
         self._curve_temperature_pending = False
-        # In the order they were sent, oldest first.
-        self._adaptive_writes: dict[asyncio.Task[bool], None] = {}
+        self._light_commands = _LightCommandSlot(
+            self.hass,
+            self._async_run_light_command,
+            self._async_discard_curve,
+        )
 
         state = self.hass.states.get(self.entity_id)
         assert state
@@ -328,7 +481,7 @@ class Light(HomeAccessory):
             if not self._pending_events and self._event_timer:
                 self._event_timer()
                 self._event_timer = None
-        self._async_cancel_adaptive_writes()
+        self._light_commands.drop_curve()
         super().async_stop()
         if self.adaptive_lighting:
             self.adaptive_lighting.stop()
@@ -348,46 +501,10 @@ class Light(HomeAccessory):
             self.driver.async_persist()
 
     @callback
-    def _async_cancel_adaptive_writes(self) -> None:
-        """Cancel the writes from the curve that are still waiting for the light."""
-        cancelled = [write.cancel() for write in tuple(self._adaptive_writes)]
-        if any(cancelled) and self.adaptive_lighting:
-            # The controller recorded the point when it sent it, but the light
-            # never received it, so the same point has to be sendable again.
+    def _async_discard_curve(self) -> None:
+        """Let the controller send again the point that never reached the light."""
+        if self.adaptive_lighting:
             self.adaptive_lighting.discard_applied()
-
-    @callback
-    def _async_supersede_adaptive_writes(
-        self, char_values: dict[str, Any], adaptive_write: bool
-    ) -> None:
-        """Drop older curve writes that a person's colour or brightness makes stale."""
-        if not adaptive_write and char_values.keys() & (
-            COLOR_ONLY_CHARS | {CHAR_BRIGHTNESS}
-        ):
-            self._async_cancel_adaptive_writes()
-
-    @callback
-    def _async_adaptive_write_done(self, write: asyncio.Task[bool]) -> None:
-        """Forget a curve write, and drop the older ones once it has reached the light.
-
-        An older write that finishes after a newer one would restore a point
-        that is no longer current. Cancelling it only when the newer one is
-        done, and not when the newer one is sent, keeps the curve moving on a
-        light that answers more slowly than the points come.
-        """
-        if write not in self._adaptive_writes:
-            return
-        older: list[asyncio.Task[bool]] = []
-        for pending in self._adaptive_writes:
-            if pending is write:
-                break
-            older.append(pending)
-        del self._adaptive_writes[write]
-        # A newer write that failed left the light with the older point, which
-        # is still the best one it can get.
-        if not write.cancelled() and write.exception() is None and write.result():
-            for pending in older:
-                pending.cancel()
 
     @property
     def turn_off_pending(self) -> bool:
@@ -446,14 +563,14 @@ class Light(HomeAccessory):
         _LOGGER.debug("Coalesced _set_chars: %s", self._pending_events)
         char_values = self._pending_events
         self._pending_events = {}
-        # The batch is the curve's alone when its temperature is all it holds.
-        adaptive_write = self._curve_temperature_pending and char_values.keys() == {
-            CHAR_COLOR_TEMPERATURE
-        }
+        # The temperature in the batch is the curve's unless a person's colour
+        # replaced it.
+        curve = (
+            self._curve_temperature_pending and CHAR_COLOR_TEMPERATURE in char_values
+        )
         self._curve_temperature_pending = False
         events = []
         service = LightService.TURN_ON
-        params: dict[str, Any] = {TargetKey.ENTITY_ID: self.entity_id}
         has_on = CHAR_ON in char_values
         state = self.hass.states.get(self.entity_id)
         entity_on = state is not None and state.state == STATE_ON
@@ -499,7 +616,6 @@ class Light(HomeAccessory):
             self._pending_turn_on_token += 1
             turn_on_token = self._pending_turn_on_token
 
-        brightness_pct = None
         if CHAR_BRIGHTNESS in char_values:
             if char_values[CHAR_BRIGHTNESS] == 0:
                 if has_on:
@@ -507,8 +623,6 @@ class Light(HomeAccessory):
                 else:
                     events.append("Set state to 0")
                 service = LightService.TURN_OFF
-            else:
-                brightness_pct = char_values[CHAR_BRIGHTNESS]
             events.append(f"brightness at {char_values[CHAR_BRIGHTNESS]}%")
 
         if service == LightService.TURN_OFF:
@@ -521,20 +635,59 @@ class Light(HomeAccessory):
             # clear it.
             self._pending_turn_off = state is None or state.state == STATE_ON
             self._pending_turn_off_token += 1
-            # A colour write still in flight would switch the light back on.
-            self._async_cancel_adaptive_writes()
-            self.hass.async_create_task(
-                self._async_call_light_service(
+            self._light_commands.submit(
+                _LightCommand(
                     service,
-                    {TargetKey.ENTITY_ID: self.entity_id},
-                    ", ".join(events),
-                    CHAR_COLOR_TEMPERATURE in char_values,
+                    description=", ".join(events),
+                    sets_colour=CHAR_COLOR_TEMPERATURE in char_values,
                     turn_off_token=self._pending_turn_off_token,
-                ),
-                eager_start=True,
+                )
             )
             return
 
+        self._light_commands.submit(
+            _LightCommand(
+                service,
+                dict(char_values),
+                curve=curve,
+                sets_colour=CHAR_COLOR_TEMPERATURE in char_values,
+                turn_on_token=turn_on_token,
+            )
+        )
+
+    async def _async_run_light_command(self, command: _LightCommand) -> bool:
+        """Send a command to the light, built from the newest state."""
+        if command.service == LightService.TURN_OFF:
+            params: dict[str, Any] = {TargetKey.ENTITY_ID: self.entity_id}
+            description = command.description
+        else:
+            params, events = self._async_light_params(command.char_values)
+            description = ", ".join(events)
+            _LOGGER.debug(
+                "Calling light service with params: %s -> %s",
+                command.char_values,
+                params,
+            )
+        return await self._async_call_light_service(
+            command.service,
+            params,
+            description,
+            command.sets_colour,
+            command.turn_on_token,
+            command.turn_off_token,
+        )
+
+    def _async_light_params(
+        self, char_values: dict[str, Any]
+    ) -> tuple[dict[str, Any], list[str]]:
+        """Build the light.turn_on data for the characteristics a person wrote."""
+        params: dict[str, Any] = {TargetKey.ENTITY_ID: self.entity_id}
+        events = []
+        if CHAR_ON in char_values:
+            events.append(f"Set state to {char_values[CHAR_ON]}")
+        brightness_pct = char_values.get(CHAR_BRIGHTNESS)
+        if brightness_pct is not None:
+            events.append(f"brightness at {brightness_pct}%")
         # The white channel tuples below already carry the brightness.
         brightness_in_colour = False
         warm_colour_tuple = False
@@ -594,23 +747,7 @@ class Light(HomeAccessory):
         if brightness_pct and not brightness_in_colour:
             params[LightServiceArgument.BRIGHTNESS_PCT] = brightness_pct
 
-        _LOGGER.debug(
-            "Calling light service with params: %s -> %s", char_values, params
-        )
-        self._async_supersede_adaptive_writes(char_values, adaptive_write)
-        write = self.hass.async_create_task(
-            self._async_call_light_service(
-                service,
-                params,
-                ", ".join(events),
-                CHAR_COLOR_TEMPERATURE in char_values,
-                turn_on_token,
-            ),
-            eager_start=True,
-        )
-        if adaptive_write:
-            self._adaptive_writes[write] = None
-            write.add_done_callback(self._async_adaptive_write_done)
+        return params, events
 
     async def _async_call_light_service(
         self,
@@ -677,8 +814,9 @@ class Light(HomeAccessory):
             self._pending_turn_on = False
         else:
             self._pending_turn_off = False
-            # The light is off: a colour write still in flight would switch it on.
-            self._async_cancel_adaptive_writes()
+            # The light is off: a point of the curve still waiting would switch
+            # it on.
+            self._light_commands.drop_curve()
         color_mode = attributes.get(LightEntityStateAttribute.COLOR_MODE)
         self.char_on.set_value(int(state == STATE_ON))
         color_mode_changed = self._previous_color_mode != color_mode

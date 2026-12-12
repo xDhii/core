@@ -748,28 +748,27 @@ async def test_an_adaptive_point_is_published_once_to_the_subscribers(
     assert [event[HAP_REPR_VALUE] for event in published] == [300]
 
 
-async def test_a_slow_adaptive_write_does_not_land_after_the_accessory_stops(
+async def test_a_curve_point_waiting_behind_a_slow_write_is_dropped_when_the_accessory_stops(
     hass: HomeAssistant, hk_driver: HomeDriver
 ) -> None:
-    """A reload must not let the old accessory's colour temperature arrive late."""
+    """A reload does not let the old accessory's next point arrive late."""
     acc = await _setup_light(hass, hk_driver)
-    release = asyncio.Event()
-    landed: list[ServiceCall] = []
+    slow_gate = asyncio.Event()
+    next_gate = asyncio.Event()
+    next_gate.set()
+    landed = await _start_a_slow_curve_write(hass, acc, [slow_gate, next_gate])
 
-    async def slow_turn_on(call: ServiceCall) -> None:
-        await release.wait()
-        landed.append(call)
-
-    hass.services.async_register(LIGHT_DOMAIN, "turn_on", slow_turn_on)
-    acc.async_set_adaptive_color_temperature(300)
+    acc.async_set_adaptive_color_temperature(250)
     _fire_light_coalesce(hass)
     await asyncio.sleep(0)
-
     acc.async_stop()
-    release.set()
+    slow_gate.set()
     await hass.async_block_till_done()
 
-    assert not landed
+    # The call in flight cannot be taken back, the point behind it is.
+    assert [call.data[LightServiceArgument.COLOR_TEMP_KELVIN] for call in landed] == [
+        3333
+    ]
 
 
 async def test_a_slow_write_from_the_home_app_still_lands_after_the_accessory_stops(
@@ -942,18 +941,24 @@ async def test_a_slow_curve_write_does_not_overwrite_a_newer_colour_from_the_hom
     await hass.async_block_till_done()
 
     assert [call.data[LightServiceArgument.COLOR_TEMP_KELVIN] for call in landed] == [
-        2500
+        3333,
+        2500,
     ]
 
 
-async def test_a_slow_curve_write_does_not_turn_the_light_back_on_after_an_off(
+async def test_an_off_is_sent_after_the_curve_write_in_flight(
     hass: HomeAssistant, hk_driver: HomeDriver
 ) -> None:
-    """An Off from the Home app is not undone by a colour write still in flight."""
+    """An Off from the Home app is the last thing the light is asked."""
     acc = await _setup_light(hass, hk_driver)
     curve_gate = asyncio.Event()
     landed = await _start_a_slow_curve_write(hass, acc, [curve_gate])
-    call_turn_off = async_mock_service(hass, LIGHT_DOMAIN, "turn_off")
+    landed_before_off: list[int] = []
+
+    async def turn_off(call: ServiceCall) -> None:
+        landed_before_off.append(len(landed))
+
+    hass.services.async_register(LIGHT_DOMAIN, "turn_off", turn_off)
 
     await _send_chars(hk_driver, acc, {"on": 0})
     _fire_light_coalesce(hass)
@@ -961,18 +966,23 @@ async def test_a_slow_curve_write_does_not_turn_the_light_back_on_after_an_off(
     curve_gate.set()
     await hass.async_block_till_done()
 
-    assert len(call_turn_off) == 1
-    assert not landed
+    assert len(landed) == 1
+    assert landed_before_off == [1]
 
 
-async def test_a_slow_curve_write_does_not_turn_the_light_back_on_after_it_goes_off(
+async def test_a_curve_point_waiting_when_the_light_goes_off_is_dropped(
     hass: HomeAssistant, hk_driver: HomeDriver
 ) -> None:
-    """A light that reports off is not switched on by a colour write in flight."""
+    """A light that reports off is not switched on by the next point."""
     acc = await _setup_light(hass, hk_driver)
     curve_gate = asyncio.Event()
-    landed = await _start_a_slow_curve_write(hass, acc, [curve_gate])
+    next_gate = asyncio.Event()
+    next_gate.set()
+    landed = await _start_a_slow_curve_write(hass, acc, [curve_gate, next_gate])
 
+    acc.async_set_adaptive_color_temperature(250)
+    _fire_light_coalesce(hass)
+    await asyncio.sleep(0)
     hass.states.async_set(
         "light.demo",
         STATE_OFF,
@@ -987,7 +997,9 @@ async def test_a_slow_curve_write_does_not_turn_the_light_back_on_after_it_goes_
     curve_gate.set()
     await hass.async_block_till_done()
 
-    assert not landed
+    assert [call.data[LightServiceArgument.COLOR_TEMP_KELVIN] for call in landed] == [
+        3333
+    ]
 
 
 async def test_stopping_keeps_the_brightness_but_not_the_curve_it_was_batched_with(
@@ -1043,7 +1055,7 @@ async def test_stopping_keeps_a_colour_temperature_the_person_chose_after_the_cu
 async def test_a_slow_curve_write_does_not_restore_an_older_temperature(
     hass: HomeAssistant, hk_driver: HomeDriver
 ) -> None:
-    """The light keeps the newer point even if the older write finishes last."""
+    """The light ends on the newer point even when the older write is slow."""
     acc = await _setup_light(hass, hk_driver)
     older_gate = asyncio.Event()
     newer_gate = asyncio.Event()
@@ -1057,51 +1069,15 @@ async def test_a_slow_curve_write_does_not_restore_an_older_temperature(
     await hass.async_block_till_done()
 
     assert [call.data[LightServiceArgument.COLOR_TEMP_KELVIN] for call in landed] == [
-        4000
-    ]
-
-
-@pytest.mark.parametrize(
-    "error",
-    [HomeAssistantError("The bulb is unreachable"), RuntimeError("Unexpected")],
-)
-async def test_a_failed_newer_curve_write_keeps_the_older_one(
-    hass: HomeAssistant, hk_driver: HomeDriver, error: Exception
-) -> None:
-    """An older point is not dropped for a newer one the light never received."""
-    acc = await _setup_light(hass, hk_driver)
-    older_gate = asyncio.Event()
-    calls: list[ServiceCall] = []
-    landed: list[ServiceCall] = []
-
-    async def turn_on(call: ServiceCall) -> None:
-        calls.append(call)
-        if len(calls) == 1:
-            await older_gate.wait()
-            landed.append(call)
-            return
-        raise error
-
-    hass.services.async_register(LIGHT_DOMAIN, "turn_on", turn_on)
-    acc.async_set_adaptive_color_temperature(300)
-    _fire_light_coalesce(hass)
-    await asyncio.sleep(0)
-
-    acc.async_set_adaptive_color_temperature(250)
-    _fire_light_coalesce(hass)
-    await asyncio.sleep(0)
-    older_gate.set()
-    await hass.async_block_till_done()
-
-    assert [call.data[LightServiceArgument.COLOR_TEMP_KELVIN] for call in landed] == [
-        3333
+        3333,
+        4000,
     ]
 
 
 async def test_a_slow_curve_write_does_not_restore_an_older_brightness(
     hass: HomeAssistant, hk_driver: HomeDriver
 ) -> None:
-    """A brightness the person asked for is not overwritten by an older write."""
+    """A brightness the person asked for reaches the light after the older write."""
     acc = await _setup_light(hass, hk_driver)
     curve_gate = asyncio.Event()
     person_gate = asyncio.Event()
@@ -1114,9 +1090,10 @@ async def test_a_slow_curve_write_does_not_restore_an_older_brightness(
     curve_gate.set()
     await hass.async_block_till_done()
 
-    assert len(landed) == 1
-    assert landed[0].data[LightServiceArgument.BRIGHTNESS_PCT] == 40
-    assert LightServiceArgument.COLOR_TEMP_KELVIN not in landed[0].data
+    assert len(landed) == 2
+    assert LightServiceArgument.COLOR_TEMP_KELVIN in landed[0].data
+    assert landed[1].data[LightServiceArgument.BRIGHTNESS_PCT] == 40
+    assert LightServiceArgument.COLOR_TEMP_KELVIN not in landed[1].data
 
 
 async def test_curve_points_still_land_when_the_light_answers_slower_than_they_come(
@@ -1142,105 +1119,30 @@ async def test_curve_points_still_land_when_the_light_answers_slower_than_they_c
     ]
 
 
-async def test_a_curve_write_cancelled_by_an_off_is_sent_again_at_the_same_point(
+async def test_an_off_followed_by_an_on_while_a_curve_write_is_in_flight_sends_only_the_on(
     hass: HomeAssistant, hk_driver: HomeDriver
 ) -> None:
-    """A point the light never received is not remembered as applied."""
+    """The person's last word is the On, so the Off in between never goes out."""
     acc = await _setup_light(hass, hk_driver, state=STATE_ON)
-    assert acc.adaptive_lighting is not None
-    async_mock_service(hass, LIGHT_DOMAIN, "turn_on")
-    async_mock_service(hass, LIGHT_DOMAIN, "turn_off")
-    await _write_control(hass, acc, TRANSITION_CONTROL_WRITE)
-    await _wait_for_light_coalesce(hass)
-
-    # From here on the light takes its time over the curve, but not over the
-    # requests of the person.
     curve_gate = asyncio.Event()
-    person_gate = asyncio.Event()
-    person_gate.set()
-    resent_gate = asyncio.Event()
-    resent_gate.set()
-    gates = [curve_gate, person_gate, resent_gate]
-    landed: list[ServiceCall] = []
+    on_gate = asyncio.Event()
+    on_gate.set()
+    landed = await _start_a_slow_curve_write(hass, acc, [curve_gate, on_gate])
+    call_turn_off = async_mock_service(hass, LIGHT_DOMAIN, "turn_off")
 
-    async def turn_on(call: ServiceCall) -> None:
-        await gates.pop(0).wait()
-        landed.append(call)
-
-    hass.services.async_register(LIGHT_DOMAIN, "turn_on", turn_on)
-    acc.adaptive_lighting.discard_applied()
-    acc.adaptive_lighting.update_now()
-    _fire_light_coalesce(hass)
-    await asyncio.sleep(0)
-
-    # The Off cancels the write that is still on its way, and the On comes back
-    # before the entity has reported off or the curve has ticked.
     await _send_chars(hk_driver, acc, {"on": 0})
     _fire_light_coalesce(hass)
     await asyncio.sleep(0)
     await _send_chars(hk_driver, acc, {"on": 1})
     _fire_light_coalesce(hass)
     await asyncio.sleep(0)
-    acc.adaptive_lighting.update_now()
-    _fire_light_coalesce(hass)
-    await asyncio.sleep(0)
     curve_gate.set()
     await hass.async_block_till_done()
 
-    assert (
-        sum(LightServiceArgument.COLOR_TEMP_KELVIN in call.data for call in landed) == 1
-    )
-
-
-async def test_an_older_curve_write_cancelled_by_a_newer_one_keeps_the_newer_point(
-    hass: HomeAssistant, hk_driver: HomeDriver
-) -> None:
-    """The point that reached the light stays remembered as applied."""
-    acc = await _setup_light(hass, hk_driver, state=STATE_ON)
-    assert acc.adaptive_lighting is not None
-    async_mock_service(hass, LIGHT_DOMAIN, "turn_on")
-    await _write_control(hass, acc, TRANSITION_CONTROL_WRITE)
-    await _wait_for_light_coalesce(hass)
-
-    older_gate = asyncio.Event()
-    newer_gate = asyncio.Event()
-    newer_gate.set()
-    gates = [older_gate, newer_gate, newer_gate]
-    landed: list[ServiceCall] = []
-
-    async def turn_on(call: ServiceCall) -> None:
-        await gates.pop(0).wait()
-        landed.append(call)
-
-    hass.services.async_register(LIGHT_DOMAIN, "turn_on", turn_on)
-    acc.adaptive_lighting.discard_applied()
-    acc.adaptive_lighting.update_now()
-    _fire_light_coalesce(hass)
-    await asyncio.sleep(0)
-
-    # A dimmer light moves the curve to another point, which reaches the light
-    # first and makes the older write obsolete.
-    hass.states.async_set(
-        "light.demo",
-        STATE_ON,
-        {
-            LightEntityCapabilityAttribute.SUPPORTED_COLOR_MODES: [
-                ColorMode.COLOR_TEMP
-            ],
-            LightEntityStateAttribute.BRIGHTNESS: 128,
-            LightEntityStateAttribute.COLOR_TEMP_KELVIN: 4000,
-        },
-    )
-    await asyncio.sleep(0)
-    _fire_light_coalesce(hass)
-    await asyncio.sleep(0)
-    acc.adaptive_lighting.update_now()
-    _fire_light_coalesce(hass)
-    await asyncio.sleep(0)
-    older_gate.set()
-    await hass.async_block_till_done()
-
-    assert len(landed) == 1
+    assert not call_turn_off
+    assert len(landed) == 2
+    assert LightServiceArgument.COLOR_TEMP_KELVIN in landed[0].data
+    assert LightServiceArgument.COLOR_TEMP_KELVIN not in landed[1].data
 
 
 async def test_stopping_the_accessory_cancels_the_updates(
@@ -1769,3 +1671,310 @@ async def test_a_point_the_light_rejected_is_sent_again_by_the_next_update(
 
     assert len(landed) == 1
     assert landed[0].data == rejected[0].data
+
+
+async def test_an_off_waits_for_a_batch_that_mixes_the_curve_and_a_brightness(
+    hass: HomeAssistant, hk_driver: HomeDriver
+) -> None:
+    """A slow batch of a person's brightness and a curve point cannot outlive an Off."""
+    acc = await _setup_light(hass, hk_driver)
+    batch_gate = asyncio.Event()
+    landed: list[ServiceCall] = []
+    landed_before_off: list[int] = []
+
+    async def turn_on(call: ServiceCall) -> None:
+        await batch_gate.wait()
+        landed.append(call)
+
+    async def turn_off(call: ServiceCall) -> None:
+        landed_before_off.append(len(landed))
+
+    hass.services.async_register(LIGHT_DOMAIN, "turn_on", turn_on)
+    hass.services.async_register(LIGHT_DOMAIN, "turn_off", turn_off)
+    acc.async_set_adaptive_color_temperature(250)
+    await _send_chars(hk_driver, acc, {"brightness": 60})
+    _fire_light_coalesce(hass)
+    await asyncio.sleep(0)
+
+    await _send_chars(hk_driver, acc, {"on": 0})
+    _fire_light_coalesce(hass)
+    await asyncio.sleep(0)
+    batch_gate.set()
+    await hass.async_block_till_done()
+
+    assert landed[0].data[LightServiceArgument.BRIGHTNESS_PCT] == 60
+    assert LightServiceArgument.COLOR_TEMP_KELVIN in landed[0].data
+    assert landed_before_off == [1]
+
+
+async def test_an_off_is_not_overtaken_by_a_device_command_still_running(
+    hass: HomeAssistant, hk_driver: HomeDriver
+) -> None:
+    """A device command that outlives its service call still finishes before the Off."""
+    acc = await _setup_light(hass, hk_driver)
+    device_gate = asyncio.Event()
+    device: list[str] = []
+
+    async def send_to_the_device() -> None:
+        await device_gate.wait()
+        device.append("on")
+
+    async def turn_on(call: ServiceCall) -> None:
+        # Like an integration that hands the command to an executor job.
+        await asyncio.shield(asyncio.ensure_future(send_to_the_device()))
+
+    async def turn_off(call: ServiceCall) -> None:
+        device.append("off")
+
+    hass.services.async_register(LIGHT_DOMAIN, "turn_on", turn_on)
+    hass.services.async_register(LIGHT_DOMAIN, "turn_off", turn_off)
+    acc.async_set_adaptive_color_temperature(300)
+    _fire_light_coalesce(hass)
+    await asyncio.sleep(0)
+
+    await _send_chars(hk_driver, acc, {"on": 0})
+    _fire_light_coalesce(hass)
+    await asyncio.sleep(0)
+    device_gate.set()
+    await hass.async_block_till_done()
+
+    assert device == ["on", "off"]
+
+
+async def test_the_commands_waiting_for_a_slow_write_are_sent_as_one(
+    hass: HomeAssistant, hk_driver: HomeDriver
+) -> None:
+    """The newest brightness and colour of the person go out in a single call."""
+    acc = await _setup_light(hass, hk_driver)
+    slow_gate = asyncio.Event()
+    merged_gate = asyncio.Event()
+    merged_gate.set()
+    landed = await _start_a_slow_curve_write(hass, acc, [slow_gate, merged_gate])
+
+    for writes in ({"brightness": 30}, {"brightness": 60}, {"color_temp": 400}):
+        await _send_chars(hk_driver, acc, writes)
+        _fire_light_coalesce(hass)
+        await asyncio.sleep(0)
+    slow_gate.set()
+    await hass.async_block_till_done()
+
+    assert len(landed) == 2
+    assert landed[1].data[LightServiceArgument.BRIGHTNESS_PCT] == 60
+    assert landed[1].data[LightServiceArgument.COLOR_TEMP_KELVIN] == 2500
+
+
+async def test_an_on_waits_for_the_off_in_flight(
+    hass: HomeAssistant, hk_driver: HomeDriver
+) -> None:
+    """A light is not asked to turn on while it is still being turned off."""
+    acc = await _setup_light(hass, hk_driver)
+    off_gate = asyncio.Event()
+    asked: list[str] = []
+
+    async def turn_off(call: ServiceCall) -> None:
+        await off_gate.wait()
+        asked.append("off")
+
+    async def turn_on(call: ServiceCall) -> None:
+        asked.append("on")
+
+    hass.services.async_register(LIGHT_DOMAIN, "turn_off", turn_off)
+    hass.services.async_register(LIGHT_DOMAIN, "turn_on", turn_on)
+
+    await _send_chars(hk_driver, acc, {"on": 0})
+    _fire_light_coalesce(hass)
+    await asyncio.sleep(0)
+    await _send_chars(hk_driver, acc, {"brightness": 50})
+    _fire_light_coalesce(hass)
+    await asyncio.sleep(0)
+    off_gate.set()
+    await hass.async_block_till_done()
+
+    assert asked == ["off", "on"]
+
+
+async def test_a_person_brightness_replaces_the_curve_point_waiting(
+    hass: HomeAssistant, hk_driver: HomeDriver
+) -> None:
+    """A point computed for the old brightness does not go out with the new one."""
+    acc = await _setup_light(hass, hk_driver)
+    slow_gate = asyncio.Event()
+    next_gate = asyncio.Event()
+    next_gate.set()
+    landed = await _start_a_slow_curve_write(hass, acc, [slow_gate, next_gate])
+
+    acc.async_set_adaptive_color_temperature(250)
+    _fire_light_coalesce(hass)
+    await asyncio.sleep(0)
+    await _send_chars(hk_driver, acc, {"brightness": 40})
+    _fire_light_coalesce(hass)
+    await asyncio.sleep(0)
+    slow_gate.set()
+    await hass.async_block_till_done()
+
+    assert len(landed) == 2
+    assert landed[1].data[LightServiceArgument.BRIGHTNESS_PCT] == 40
+    assert LightServiceArgument.COLOR_TEMP_KELVIN not in landed[1].data
+
+
+async def test_the_newest_curve_point_replaces_the_one_waiting(
+    hass: HomeAssistant, hk_driver: HomeDriver
+) -> None:
+    """A light that answers slowly is not sent points it has no time to show."""
+    acc = await _setup_light(hass, hk_driver)
+    slow_gate = asyncio.Event()
+    next_gate = asyncio.Event()
+    next_gate.set()
+    landed = await _start_a_slow_curve_write(hass, acc, [slow_gate, next_gate])
+
+    for mireds in (250, 200):
+        acc.async_set_adaptive_color_temperature(mireds)
+        _fire_light_coalesce(hass)
+        await asyncio.sleep(0)
+    slow_gate.set()
+    await hass.async_block_till_done()
+
+    assert [call.data[LightServiceArgument.COLOR_TEMP_KELVIN] for call in landed] == [
+        3333,
+        5000,
+    ]
+
+
+async def test_a_curve_point_dropped_for_an_off_that_fails_is_sent_again(
+    hass: HomeAssistant, hk_driver: HomeDriver
+) -> None:
+    """The controller does not remember a point the light never received."""
+    acc = await _setup_light(hass, hk_driver, state=STATE_ON)
+    assert acc.adaptive_lighting is not None
+    async_mock_service(hass, LIGHT_DOMAIN, "turn_on")
+    await _write_control(hass, acc, TRANSITION_CONTROL_WRITE)
+    await _wait_for_light_coalesce(hass)
+
+    first_gate = asyncio.Event()
+    resent_gate = asyncio.Event()
+    resent_gate.set()
+    landed: list[ServiceCall] = []
+    gates = [first_gate, resent_gate]
+
+    async def turn_on(call: ServiceCall) -> None:
+        await gates.pop(0).wait()
+        landed.append(call)
+
+    async def failing_turn_off(call: ServiceCall) -> None:
+        raise HomeAssistantError("The bulb is unreachable")
+
+    hass.services.async_register(LIGHT_DOMAIN, "turn_on", turn_on)
+    hass.services.async_register(LIGHT_DOMAIN, "turn_off", failing_turn_off)
+    acc.adaptive_lighting.discard_applied()
+    acc.adaptive_lighting.update_now()
+    _fire_light_coalesce(hass)
+    await asyncio.sleep(0)
+
+    # A dimmer light moves the curve to another point, which has to wait.
+    hass.states.async_set(
+        "light.demo",
+        STATE_ON,
+        {
+            LightEntityCapabilityAttribute.SUPPORTED_COLOR_MODES: [
+                ColorMode.COLOR_TEMP
+            ],
+            LightEntityStateAttribute.BRIGHTNESS: 128,
+            LightEntityStateAttribute.COLOR_TEMP_KELVIN: 4000,
+        },
+    )
+    await asyncio.sleep(0)
+    _fire_light_coalesce(hass)
+    await asyncio.sleep(0)
+    await _send_chars(hk_driver, acc, {"on": 0})
+    _fire_light_coalesce(hass)
+    await asyncio.sleep(0)
+    first_gate.set()
+    await hass.async_block_till_done()
+    assert len(landed) == 1
+
+    acc.adaptive_lighting.update_now()
+    await _wait_for_light_coalesce(hass)
+
+    assert len(landed) == 2
+
+
+async def test_the_command_waiting_is_sent_when_the_one_in_flight_fails(
+    hass: HomeAssistant, hk_driver: HomeDriver
+) -> None:
+    """A light that rejected a command is still sent the next one."""
+    acc = await _setup_light(hass, hk_driver)
+    fail_gate = asyncio.Event()
+    landed: list[ServiceCall] = []
+
+    async def failing(call: ServiceCall) -> None:
+        await fail_gate.wait()
+        raise HomeAssistantError("The bulb is unreachable")
+
+    async def working(call: ServiceCall) -> None:
+        landed.append(call)
+
+    outcomes = [failing, working]
+
+    async def turn_on(call: ServiceCall) -> None:
+        await outcomes.pop(0)(call)
+
+    hass.services.async_register(LIGHT_DOMAIN, "turn_on", turn_on)
+    await _send_chars(hk_driver, acc, {"brightness": 30})
+    _fire_light_coalesce(hass)
+    await asyncio.sleep(0)
+    await _send_chars(hk_driver, acc, {"brightness": 60})
+    _fire_light_coalesce(hass)
+    await asyncio.sleep(0)
+    fail_gate.set()
+    await hass.async_block_till_done()
+
+    assert [call.data[LightServiceArgument.BRIGHTNESS_PCT] for call in landed] == [60]
+
+
+async def test_a_curve_point_joins_the_brightness_of_the_person_waiting(
+    hass: HomeAssistant, hk_driver: HomeDriver
+) -> None:
+    """The brightness and the point that follows it reach the light together."""
+    acc = await _setup_light(hass, hk_driver)
+    slow_gate = asyncio.Event()
+    next_gate = asyncio.Event()
+    next_gate.set()
+    landed = await _start_a_slow_curve_write(hass, acc, [slow_gate, next_gate])
+
+    await _send_chars(hk_driver, acc, {"brightness": 40})
+    _fire_light_coalesce(hass)
+    await asyncio.sleep(0)
+    acc.async_set_adaptive_color_temperature(250)
+    _fire_light_coalesce(hass)
+    await asyncio.sleep(0)
+    slow_gate.set()
+    await hass.async_block_till_done()
+
+    assert len(landed) == 2
+    assert landed[1].data[LightServiceArgument.BRIGHTNESS_PCT] == 40
+    assert landed[1].data[LightServiceArgument.COLOR_TEMP_KELVIN] == 4000
+
+
+async def test_a_curve_point_does_not_replace_the_colour_of_the_person_waiting(
+    hass: HomeAssistant, hk_driver: HomeDriver
+) -> None:
+    """A colour a person picked while the light was busy is the one it gets."""
+    acc = await _setup_light(hass, hk_driver)
+    slow_gate = asyncio.Event()
+    next_gate = asyncio.Event()
+    next_gate.set()
+    landed = await _start_a_slow_curve_write(hass, acc, [slow_gate, next_gate])
+
+    await _send_chars(hk_driver, acc, {"color_temp": 400})
+    _fire_light_coalesce(hass)
+    await asyncio.sleep(0)
+    acc.async_set_adaptive_color_temperature(250)
+    _fire_light_coalesce(hass)
+    await asyncio.sleep(0)
+    slow_gate.set()
+    await hass.async_block_till_done()
+
+    assert [call.data[LightServiceArgument.COLOR_TEMP_KELVIN] for call in landed] == [
+        3333,
+        2500,
+    ]
