@@ -70,6 +70,7 @@ from .const import (
     PROP_MIN_VALUE,
     SERV_LIGHTBULB,
 )
+from .curve_record import async_get_curve_record
 from .light_commands import LightCommand, async_get_light_command_slot
 from .util import get_min_max, max_kelvin_to_mireds
 
@@ -473,6 +474,24 @@ class Light(HomeAccessory):
             self.adaptive_lighting.notify_manual_change()
 
     @property
+    def _reports_curve(self) -> bool:
+        """Whether the light reports the curve's temperature as it was sent."""
+        return self.color_temp_supported and CONF_RGB_BELOW_KELVIN not in self.config
+
+    @property
+    def curve_taking_over(self) -> bool:
+        """Whether HomeKit asked for the next point, so no report is awaited."""
+        return async_get_curve_record(self.hass, self.entity_id).taking_over
+
+    @callback
+    def async_take_over_curve(self) -> None:
+        """Let a schedule a person switched on replace what the light shows."""
+        state = self.hass.states.get(self.entity_id)
+        async_get_curve_record(self.hass, self.entity_id).reset(
+            take_over=state is not None and state.state == STATE_ON
+        )
+
+    @property
     def turn_off_pending(self) -> bool:
         """Whether the curve still has to wait after a requested turn-off."""
         return self._light_commands.turn_off_blocks_curve
@@ -560,6 +579,8 @@ class Light(HomeAccessory):
         turn_on_was_pending = self._light_commands.turn_on_unconfirmed
         if wants_turn_on:
             turn_on_token = self._light_commands.request_turn_on(entity_on=entity_on)
+            if not entity_on:
+                async_get_curve_record(self.hass, self.entity_id).reset(take_over=True)
 
         if CHAR_BRIGHTNESS in char_values:
             if char_values[CHAR_BRIGHTNESS] == 0:
@@ -679,13 +700,32 @@ class Light(HomeAccessory):
                 if self.adaptive_lighting:
                     self.adaptive_lighting.discard_applied()
                 return True
-            if command.curve:
+            curve = command.curve
+            state = self.hass.states.get(self.entity_id)
+            record = async_get_curve_record(self.hass, self.entity_id)
+            if (
+                curve
+                and self._reports_curve
+                and state is not None
+                and not record.may_write(state)
+            ):
+                _LOGGER.debug(
+                    "%s: changed outside HomeKit, not adapting", self.entity_id
+                )
+                self._async_discard_curve()
+                curve = False
+                del char_values[CHAR_COLOR_TEMPERATURE]
+                if not char_values:
+                    return True
+            if curve:
                 # Bulbs on the RGBWW/RGB paths do not report color_temp_kelvin,
                 # so the state update would leave the characteristic stale.
                 previous_temperature = self.char_color_temp.value
                 self.char_color_temp.set_value(char_values[CHAR_COLOR_TEMPERATURE])
                 curve_temperature = self.char_color_temp.value
             params, events = self._async_light_params(char_values)
+            if curve and state is not None and self._reports_curve:
+                record.note_sent(state, params[LightServiceArgument.COLOR_TEMP_KELVIN])
             description = ", ".join(events)
             _LOGGER.debug(
                 "Calling light service with params: %s -> %s",

@@ -52,6 +52,7 @@ from homeassistant.components.homekit.adaptive_lighting import (
     CHAR_ACTIVE_TRANSITION_COUNT,
     CHAR_SUPPORTED_TRANSITION_CONFIGURATION,
     CHAR_TRANSITION_CONTROL,
+    REPORT_WAIT,
 )
 from homeassistant.components.homekit.const import (
     CHAR_BRIGHTNESS,
@@ -67,6 +68,7 @@ from homeassistant.components.homekit.const import (
     SERV_LIGHTBULB,
     SIGNAL_RELOAD_ENTITIES,
 )
+from homeassistant.components.homekit.curve_record import CurveRecord
 from homeassistant.components.homekit.light_commands import (
     DATA_LIGHT_COMMANDS,
     LIGHT_CALL_ABANDON_TIMEOUT,
@@ -97,7 +99,7 @@ from homeassistant.const import (
     STATE_UNKNOWN,
     CommonServiceArgument,
 )
-from homeassistant.core import Event, HomeAssistant, ServiceCall, callback
+from homeassistant.core import Event, HomeAssistant, ServiceCall, State, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
@@ -285,6 +287,12 @@ async def _wait_for_light_coalesce(hass: HomeAssistant) -> None:
     """Wait for the light characteristic writes to be coalesced into a call."""
     _fire_light_coalesce(hass)
     await hass.async_block_till_done()
+
+
+async def _wait_for_report(hass: HomeAssistant) -> None:
+    """Wait for the rest of a change made outside HomeKit, and for the curve."""
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=REPORT_WAIT))
+    await _wait_for_light_coalesce(hass)
 
 
 def _active_transitions(acc: Light) -> int:
@@ -1001,7 +1009,7 @@ async def test_a_light_that_comes_back_different_is_rebuilt(
 
     hass.states.async_set("light.demo", STATE_ON, attributes | changed_attributes)
     await hass.async_block_till_done()
-    await _wait_for_light_coalesce(hass)
+    await _wait_for_report(hass)
 
     assert reloads == expected_reloads
     assert len(call_turn_on) == expected_writes
@@ -1075,7 +1083,7 @@ async def test_the_curve_resumes_when_the_old_range_is_back(
     call_turn_on.clear()
 
     hass.states.async_set("light.demo", STATE_ON, attributes)
-    await _wait_for_light_coalesce(hass)
+    await _wait_for_report(hass)
 
     assert len(call_turn_on) == 1
 
@@ -1613,7 +1621,7 @@ async def test_switching_the_light_on_applies_the_curve_at_once(
         },
     )
     await hass.async_block_till_done()
-    await _wait_for_light_coalesce(hass)
+    await _wait_for_report(hass)
 
     assert len(call_turn_on) == 1
     assert LightServiceArgument.COLOR_TEMP_KELVIN in call_turn_on[0].data
@@ -1645,7 +1653,7 @@ async def test_a_brightness_change_applies_the_curve_at_once(
         },
     )
     await hass.async_block_till_done()
-    await _wait_for_light_coalesce(hass)
+    await _wait_for_report(hass)
 
     assert len(call_turn_on) == 2
     assert call_turn_on[1].data[LightServiceArgument.COLOR_TEMP_KELVIN] != at_full
@@ -2287,7 +2295,7 @@ async def test_a_curve_point_dropped_for_an_off_that_fails_is_sent_again(
     assert len(landed) == 1
 
     acc.adaptive_lighting.update_now()
-    await _wait_for_light_coalesce(hass)
+    await _wait_for_report(hass)
 
     assert len(landed) == 2
 
@@ -4430,7 +4438,7 @@ async def test_a_replacement_that_starts_off_does_not_stay_blocked_by_an_old_off
     _report_the_light(hass, STATE_ON)
     await asyncio.sleep(0)
     await _curve_tick(hass, new)
-    await _wait_for_light_coalesce(hass)
+    await _wait_for_report(hass)
 
     assert call_turn_on
 
@@ -4886,3 +4894,302 @@ async def test_a_colour_write_keeps_the_exact_level_of_the_light(
     await _write_chars(hass, hk_driver, acc, {"color_temp": 300})
 
     assert round(calls[0].data[LightServiceArgument.BRIGHTNESS_PCT] * 255 / 100) == sent
+
+
+DEMO_LIGHT = "light.demo"
+
+
+def _report_light(hass: HomeAssistant, state: str = STATE_ON, **changes: Any) -> None:
+    """Report the light the way a change made outside HomeKit does."""
+    hass.states.async_set(
+        DEMO_LIGHT,
+        state,
+        {
+            LightEntityCapabilityAttribute.SUPPORTED_COLOR_MODES: [
+                ColorMode.COLOR_TEMP,
+                ColorMode.XY,
+            ],
+            LightEntityStateAttribute.BRIGHTNESS: 255,
+            LightEntityStateAttribute.COLOR_MODE: ColorMode.COLOR_TEMP,
+            **changes,
+        },
+    )
+
+
+COLOURED = {
+    LightEntityStateAttribute.COLOR_MODE: ColorMode.XY,
+    LightEntityStateAttribute.HS_COLOR: (240, 100),
+}
+WARM_WHITE = {LightEntityStateAttribute.COLOR_TEMP_KELVIN: 2237}
+
+
+async def _start_following(
+    hass: HomeAssistant, hk_driver: HomeDriver, freezer: FrozenDateTimeFactory
+) -> tuple[Light, list[ServiceCall]]:
+    """Run a schedule on a light that reports the point it was sent."""
+    _report_light(hass, **{LightEntityStateAttribute.COLOR_TEMP_KELVIN: 4000})
+    await hass.async_block_till_done()
+    acc = Light(hass, hk_driver, "Light", DEMO_LIGHT, 1, {CONF_ADAPTIVE_LIGHTING: True})
+    hk_driver.add_accessory(acc)
+    acc.run()
+    calls = async_mock_service(hass, LIGHT_DOMAIN, "turn_on")
+    await _write_control(hass, acc, TRANSITION_CONTROL_WRITE)
+    await _wait_for_light_coalesce(hass)
+    assert len(calls) == 1
+    _report_light(
+        hass,
+        **{
+            LightEntityStateAttribute.COLOR_TEMP_KELVIN: calls[0].data[
+                LightServiceArgument.COLOR_TEMP_KELVIN
+            ]
+        },
+    )
+    await hass.async_block_till_done()
+    freezer.tick(60)
+    calls.clear()
+    return acc, calls
+
+
+async def _next_point(hass: HomeAssistant, acc: Light) -> None:
+    """Send the current point again, as if the curve had moved."""
+    assert acc.adaptive_lighting is not None
+    acc.adaptive_lighting.discard_applied()
+    acc.adaptive_lighting.update_now()
+    await _wait_for_light_coalesce(hass)
+
+
+async def test_the_curve_goes_on_while_the_light_shows_its_points(
+    hass: HomeAssistant, hk_driver: HomeDriver, freezer: FrozenDateTimeFactory
+) -> None:
+    """A light that reports what it was sent keeps following."""
+    acc, calls = await _start_following(hass, hk_driver, freezer)
+
+    await _next_point(hass, acc)
+
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        pytest.param(COLOURED, id="colour"),
+        pytest.param(WARM_WHITE, id="another_white"),
+        pytest.param(
+            {**WARM_WHITE, LightEntityStateAttribute.BRIGHTNESS: 100},
+            id="white_and_brightness",
+        ),
+    ],
+)
+async def test_a_change_outside_homekit_is_left_alone(
+    hass: HomeAssistant,
+    hk_driver: HomeDriver,
+    freezer: FrozenDateTimeFactory,
+    changes: dict[str, Any],
+) -> None:
+    """The curve does not replace what was picked in the app of the light."""
+    acc, calls = await _start_following(hass, hk_driver, freezer)
+
+    _report_light(hass, **changes)
+    await _wait_for_report(hass)
+    await _next_point(hass, acc)
+    await _next_point(hass, acc)
+
+    assert calls == []
+    assert acc.adaptive_lighting is not None
+    assert acc.adaptive_lighting.transition is not None
+
+
+@pytest.mark.parametrize("changes", [COLOURED, WARM_WHITE], ids=["colour", "white"])
+async def test_a_scene_that_switches_the_light_on_is_left_alone(
+    hass: HomeAssistant,
+    hk_driver: HomeDriver,
+    freezer: FrozenDateTimeFactory,
+    changes: dict[str, Any],
+) -> None:
+    """A wall switch that recalls a scene is not overwritten."""
+    acc, calls = await _start_following(hass, hk_driver, freezer)
+
+    _report_light(hass, STATE_OFF)
+    await hass.async_block_till_done()
+    _report_light(hass, **changes)
+    await _wait_for_report(hass)
+    await _next_point(hass, acc)
+
+    assert calls == []
+
+
+@pytest.mark.parametrize("changes", [COLOURED, WARM_WHITE], ids=["colour", "white"])
+async def test_a_scene_reported_in_parts_is_left_alone(
+    hass: HomeAssistant,
+    hk_driver: HomeDriver,
+    freezer: FrozenDateTimeFactory,
+    changes: dict[str, Any],
+) -> None:
+    """A light can report that it came on before it reports the colour."""
+    acc, calls = await _start_following(hass, hk_driver, freezer)
+    state = hass.states.get(DEMO_LIGHT)
+    assert state is not None
+    assert acc.adaptive_lighting is not None
+
+    _report_light(hass, STATE_OFF)
+    await hass.async_block_till_done()
+    hass.states.async_set(DEMO_LIGHT, STATE_ON, state.attributes)
+    await _wait_for_light_coalesce(hass)
+    # An update that is due in between waits as well.
+    acc.adaptive_lighting.update_now()
+    await _wait_for_light_coalesce(hass)
+    _report_light(hass, **changes)
+    await _wait_for_report(hass)
+
+    assert calls == []
+
+
+async def test_a_brightness_change_outside_homekit_keeps_the_curve(
+    hass: HomeAssistant, hk_driver: HomeDriver, freezer: FrozenDateTimeFactory
+) -> None:
+    """Dimming a light elsewhere is not a colour change."""
+    _acc, calls = await _start_following(hass, hk_driver, freezer)
+    state = hass.states.get(DEMO_LIGHT)
+    assert state is not None
+
+    _report_light(
+        hass,
+        **{
+            LightEntityStateAttribute.COLOR_TEMP_KELVIN: state.attributes[
+                LightEntityStateAttribute.COLOR_TEMP_KELVIN
+            ],
+            LightEntityStateAttribute.BRIGHTNESS: 50,
+        },
+    )
+    await _wait_for_report(hass)
+
+    assert len(calls) == 1
+
+
+async def test_switching_on_from_homekit_follows_the_curve_again(
+    hass: HomeAssistant, hk_driver: HomeDriver, freezer: FrozenDateTimeFactory
+) -> None:
+    """The colour kept from before is replaced once HomeKit switches the light on."""
+    acc, calls = await _start_following(hass, hk_driver, freezer)
+    _report_light(hass, **COLOURED)
+    await _next_point(hass, acc)
+    assert calls == []
+
+    _report_light(hass, STATE_OFF)
+    await hass.async_block_till_done()
+    await _write_chars(hass, hk_driver, acc, {"on": 1})
+    _report_light(hass, **COLOURED)
+    await _wait_for_light_coalesce(hass)
+
+    assert LightServiceArgument.COLOR_TEMP_KELVIN in calls[-1].data
+
+
+async def test_switching_adaptive_lighting_on_again_replaces_the_colour(
+    hass: HomeAssistant, hk_driver: HomeDriver, freezer: FrozenDateTimeFactory
+) -> None:
+    """A person who asks for adaptive lighting gets it on a changed light."""
+    acc, calls = await _start_following(hass, hk_driver, freezer)
+    _report_light(hass, **COLOURED)
+    await _next_point(hass, acc)
+
+    await _write_control(hass, acc, "")
+    await _write_control(hass, acc, TRANSITION_CONTROL_WRITE)
+    await _wait_for_light_coalesce(hass)
+
+    assert len(calls) == 1
+
+
+async def test_a_renewed_schedule_leaves_a_changed_light_alone(
+    hass: HomeAssistant, hk_driver: HomeDriver, freezer: FrozenDateTimeFactory
+) -> None:
+    """The home hub sends a new curve by itself."""
+    acc, calls = await _start_following(hass, hk_driver, freezer)
+    _report_light(hass, **COLOURED)
+    await _next_point(hass, acc)
+
+    await _write_control(hass, acc, TRANSITION_CONTROL_WRITE)
+    await _wait_for_light_coalesce(hass)
+
+    assert calls == []
+
+
+async def test_a_brightness_from_homekit_still_reaches_a_changed_light(
+    hass: HomeAssistant, hk_driver: HomeDriver, freezer: FrozenDateTimeFactory
+) -> None:
+    """Only the temperature of the curve leaves a batch that also dims."""
+    acc, calls = await _start_following(hass, hk_driver, freezer)
+    _report_light(hass, **COLOURED)
+    await hass.async_block_till_done()
+    assert acc.adaptive_lighting is not None
+
+    acc.adaptive_lighting.discard_applied()
+    acc.adaptive_lighting.update_now()
+    await _write_chars(hass, hk_driver, acc, {"brightness": 30})
+    # The update due by now joined the batch and started its wait again.
+    await _wait_for_light_coalesce(hass)
+
+    assert len(calls) == 1
+    assert calls[0].data[LightServiceArgument.BRIGHTNESS_PCT] == 30
+    assert LightServiceArgument.COLOR_TEMP_KELVIN not in calls[0].data
+
+
+async def test_a_light_still_changing_is_not_taken_for_a_change(
+    hass: HomeAssistant, hk_driver: HomeDriver, freezer: FrozenDateTimeFactory
+) -> None:
+    """A value reported on the way to a point does not stop the curve."""
+    acc, calls = await _start_following(hass, hk_driver, freezer)
+    await _next_point(hass, acc)
+    sent = calls[0].data[LightServiceArgument.COLOR_TEMP_KELVIN]
+
+    _report_light(hass, **WARM_WHITE)
+    await _next_point(hass, acc)
+    assert len(calls) == 1
+
+    _report_light(hass, **{LightEntityStateAttribute.COLOR_TEMP_KELVIN: sent})
+    freezer.tick(60)
+    await _next_point(hass, acc)
+    assert len(calls) == 2
+
+
+async def test_a_light_that_lost_power_follows_the_curve_again(
+    hass: HomeAssistant, hk_driver: HomeDriver, freezer: FrozenDateTimeFactory
+) -> None:
+    """The default white a bulb comes back with was not picked by anyone."""
+    _acc, calls = await _start_following(hass, hk_driver, freezer)
+
+    _report_light(hass, STATE_UNAVAILABLE)
+    await hass.async_block_till_done()
+    _report_light(hass, **WARM_WHITE)
+    await _wait_for_report(hass)
+
+    assert len(calls) == 1
+
+
+async def test_a_light_that_did_not_come_on_is_not_taken_over_later(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory
+) -> None:
+    """Switching on from HomeKit claims the light for a short while only."""
+    record = CurveRecord()
+    coloured = State(DEMO_LIGHT, STATE_ON, COLOURED)
+
+    record.reset(take_over=True)
+    assert record.may_write(coloured)
+    freezer.tick(61)
+    assert not record.may_write(coloured)
+
+
+async def test_a_point_outside_the_range_of_the_light_is_recognised(
+    hass: HomeAssistant, hk_driver: HomeDriver
+) -> None:
+    """A light reports the end of its range when it was sent more."""
+    record = CurveRecord()
+    limits = {LightEntityCapabilityAttribute.MIN_COLOR_TEMP_KELVIN: 2200}
+    record.note_sent(State(DEMO_LIGHT, STATE_ON, limits), 2000)
+
+    assert record.may_write(
+        State(
+            DEMO_LIGHT,
+            STATE_ON,
+            {**limits, LightEntityStateAttribute.COLOR_TEMP_KELVIN: 2200},
+        )
+    )

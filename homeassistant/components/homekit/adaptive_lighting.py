@@ -8,6 +8,7 @@ the bridge writes to disk.
 """
 
 from collections.abc import Callable
+from datetime import datetime
 import logging
 from typing import TYPE_CHECKING, Any, override
 
@@ -21,9 +22,11 @@ from pyhap.adaptive_lighting import (
 )
 
 from homeassistant.components.light import LightEntityStateAttribute
-from homeassistant.const import STATE_ON
-from homeassistant.core import Event, EventStateChangedData, callback
-from homeassistant.helpers.event import async_track_state_change_event
+from homeassistant.const import STATE_ON, STATE_UNAVAILABLE
+from homeassistant.core import Event, EventStateChangedData, HassJob, callback
+from homeassistant.helpers.event import async_call_later, async_track_state_change_event
+
+from .curve_record import async_get_curve_record
 
 if TYPE_CHECKING:
     from pyhap.adaptive_lighting import ActiveTransition
@@ -41,6 +44,9 @@ __all__ = [
 ]
 
 _LOGGER = logging.getLogger(__name__)
+
+# A scene switches a light on or dims it before its colour is reported.
+REPORT_WAIT = 2
 
 
 class _ReportingController(_PyhapAdaptiveLightingController):  # type: ignore[misc]
@@ -81,9 +87,12 @@ class AdaptiveLightingController:
             service,
             loop=accessory.driver.loop,
             on_apply_temperature=self._apply_temperature,
-            on_disable=accessory.async_forget_curve,
+            on_disable=self._handle_disable,
         )
+        # Whether the next point is the first of a schedule a person switched on.
+        self._newly_armed = True
         self._cancel_state: Callable[[], None] | None = None
+        self._cancel_report_wait: Callable[[], None] | None = None
 
     @property
     def transition(self) -> ActiveTransition | None:
@@ -112,7 +121,16 @@ class AdaptiveLightingController:
 
     def schedule_restore(self) -> None:
         """Resume the schedule persisted in the accessory's driver state."""
+        self._newly_armed = False
         self._lib.restore()
+        self._newly_armed = self.transition is None
+
+    @callback
+    def _handle_disable(self) -> None:
+        """Drop what the schedule still holds once it ends."""
+        self._stop_waiting()
+        self._newly_armed = True
+        self.accessory.async_forget_curve()
 
     @callback
     def _apply_temperature(self, mireds: int) -> None:
@@ -122,11 +140,16 @@ class AdaptiveLightingController:
         dropped one has to be discarded or it would never be sent again.
         """
         state = self.hass.states.get(self.entity_id)
+        if self._newly_armed:
+            # A renewed schedule is not one, it leaves a changed light alone.
+            self._newly_armed = False
+            self.accessory.async_take_over_curve()
         if (
             state is None
             or state.state != STATE_ON
             or self.accessory.turn_off_pending
             or self.accessory.outdated
+            or self._cancel_report_wait
         ):
             self._lib.discard_applied()
             return
@@ -139,13 +162,17 @@ class AdaptiveLightingController:
         Apple shifts the colour with the brightness level, so switching
         the light on and changing its brightness both land on a new point
         of the curve. Waiting for the next interval leaves the light on
-        the old colour for as long as that interval.
+        the old colour for as long as that interval. A change made outside
+        HomeKit gets a moment to report its colour first.
         """
         new_state = event.data["new_state"]
+        if new_state is not None and new_state.state == STATE_UNAVAILABLE:
+            async_get_curve_record(self.hass, self.entity_id).reset(take_over=False)
         if new_state is None or new_state.state != STATE_ON:
             # A bulb keeps its own colour while it is off, so the curve has
             # to be written again on the way back even if the point has not
             # moved. A point not sent yet must not reach it either.
+            self._stop_waiting()
             self.accessory.async_forget_curve()
             self._lib.discard_applied()
             return
@@ -157,7 +184,28 @@ class AdaptiveLightingController:
             == new_state.attributes.get(LightEntityStateAttribute.BRIGHTNESS)
         ):
             return
+        self._stop_waiting()
+        if self.accessory.curve_taking_over:
+            self._lib.update_now()
+            return
+        self._cancel_report_wait = async_call_later(
+            self.hass,
+            REPORT_WAIT,
+            HassJob(self._handle_report_complete, cancel_on_shutdown=True),
+        )
+
+    @callback
+    def _handle_report_complete(self, _now: datetime) -> None:
+        """Re-evaluate the curve against everything the light reported."""
+        self._cancel_report_wait = None
         self._lib.update_now()
+
+    @callback
+    def _stop_waiting(self) -> None:
+        """Stop waiting for the rest of a report."""
+        if self._cancel_report_wait:
+            self._cancel_report_wait()
+            self._cancel_report_wait = None
 
     @callback
     def stop(self) -> None:
@@ -167,6 +215,7 @@ class AdaptiveLightingController:
         after a bridge reload.
         """
         self._lib.stop()
+        self._stop_waiting()
         if self._cancel_state is not None:
             self._cancel_state()
             self._cancel_state = None
